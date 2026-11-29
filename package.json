@@ -1,6 +1,6 @@
 {
   "name": "@questkeep/changeset",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Changesets for Questkeep and its plugins: record changes as you make them, then compute the next version, write it into the project files and generate the release notes.",
   "keywords": [
     "changelog",
