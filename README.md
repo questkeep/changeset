@@ -19,9 +19,6 @@ pnpm add -D @questkeep/changeset
 }
 ```
 
-If you set pnpm's `minimumReleaseAge`, add `minimumReleaseAgeExclude: ["@questkeep/changeset"]`
-to `pnpm-workspace.yaml` so a new release of the tool can be used right away.
-
 ## Changesets
 
 ```md
