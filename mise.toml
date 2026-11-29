@@ -2,4 +2,4 @@
 # CI uses the same file (jdx/mise-action), so local and CI versions cannot drift.
 [tools]
 node = "26.13.1"
-pnpm = "12.23.0"
+pnpm = "12.24.0"
