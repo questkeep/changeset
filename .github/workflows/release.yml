@@ -1,0 +1,185 @@
+name: Release
+
+# Manual "Release" button. Turns the pending changesets in `.changeset/` into a version (with this
+# package's own command), commits the version bump to main, tags it, publishes the package to npm
+# and creates the GitHub release.
+#
+# npm publishing uses trusted publishing (OIDC): npmjs.com trusts this workflow file of
+# questkeep/changeset, so there is no npm token, and npm adds provenance to the package. If this
+# file is renamed, update the trusted publisher on npmjs.com.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: compute the version and pack, but commit, tag and publish nothing"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # npm trusted publishing.
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Require main for a real release
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::Real releases can only run from main (this run is on ${GITHUB_REF}). Use dry_run on other branches."
+          exit 1
+
+      # The dispatched commit: a re-run plans from the same commit even when main has the release
+      # commit by now.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+
+      - name: Tests
+        run: node --test "test/*.test.mjs"
+
+      - name: Compute version and notes
+        id: plan
+        run: node bin/questkeep-changeset.mjs plan --out-dir "$RUNNER_TEMP/release-meta" --github-output
+
+      - name: Nothing to release
+        if: steps.plan.outputs.has_release != 'true'
+        run: |
+          echo "::notice::No pending changesets in .changeset/, so there is nothing to release."
+          echo "No pending changesets, nothing to release." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary
+        if: steps.plan.outputs.has_release == 'true'
+        env:
+          CURRENT: ${{ steps.plan.outputs.current }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          {
+            echo "## Release v${VERSION} (from ${CURRENT})"
+            [ "$DRY_RUN" = "true" ] && echo "**Dry run:** nothing will be committed, tagged or published."
+            echo
+            cat "$RUNNER_TEMP/release-meta/notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pack (dry run)
+        if: steps.plan.outputs.has_release == 'true' && inputs.dry_run
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          node bin/questkeep-changeset.mjs version --write "$VERSION"
+          npm publish --dry-run
+
+      # Three states, so a re-run can finish what an earlier run left half done:
+      #   complete    the tag v$VERSION is on origin: only npm and the GitHub release are (re)done.
+      #   commit-only origin/main's head is `chore(release): v$VERSION` but the tag is missing (the
+      #               commit push worked, the tag push failed): tag that commit and push the tag.
+      #   fresh       nothing was pushed: commit, tag and push everything.
+      - name: Check how far the release got (re-run)
+        id: existing
+        if: steps.plan.outputs.has_release == 'true' && !inputs.dry_run
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
+            echo "state=complete" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag v${VERSION} already exists; skipping the commit and tag."
+          elif [ "$(git log -1 --format=%s HEAD)" = "chore(release): v${VERSION}" ]; then
+            echo "state=commit-only" >> "$GITHUB_OUTPUT"
+            echo "::notice::main already has the release commit of v${VERSION} but no tag; tagging it."
+          else
+            echo "state=fresh" >> "$GITHUB_OUTPUT"
+          fi
+
+      # fresh: main must still be the commit that was planned. commit-only: the release commit must
+      # sit directly on it.
+      - name: Make sure main did not move
+        if: steps.existing.outputs.state == 'fresh' || steps.existing.outputs.state == 'commit-only'
+        env:
+          STATE: ${{ steps.existing.outputs.state }}
+        run: |
+          if [ "$STATE" = "commit-only" ]; then
+            if [ "$(git rev-parse HEAD^)" != "$GITHUB_SHA" ]; then
+              echo "::error::The release commit $(git rev-parse HEAD) is not directly on ${GITHUB_SHA}, the planned commit. Do not tag it; investigate."
+              exit 1
+            fi
+          elif [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::error::main moved from ${GITHUB_SHA} to $(git rev-parse HEAD) since the release started. Run the release again."
+            exit 1
+          fi
+
+      - name: Commit version bump and delete changesets
+        if: steps.existing.outputs.state == 'fresh'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          node bin/questkeep-changeset.mjs version --write "$VERSION"
+          node bin/questkeep-changeset.mjs consume --list "$RUNNER_TEMP/release-meta/consumed.txt"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .changeset package.json
+          git commit -m "chore(release): v${VERSION}"
+
+      # The commit goes first so a failed tag push leaves a state the next run recognizes.
+      - name: Push the release commit
+        if: steps.existing.outputs.state == 'fresh'
+        run: |
+          . scripts/retry.sh
+          retry git push origin HEAD:main
+
+      - name: Tag the release commit and push the tag
+        if: steps.existing.outputs.state == 'fresh' || steps.existing.outputs.state == 'commit-only'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          . scripts/retry.sh
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${VERSION}" -m "@questkeep/changeset v${VERSION}" HEAD
+          retry git push origin "v${VERSION}"
+
+      # Always from the tag, also on a re-run after main moved on.
+      - name: Publish to npm
+        if: steps.existing.outputs.state != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          git fetch origin tag "v${VERSION}" --no-tags --force
+          git checkout --detach "v${VERSION}"
+          if [ "$(npm view "@questkeep/changeset@${VERSION}" version 2> /dev/null)" = "$VERSION" ]; then
+            echo "::notice::@questkeep/changeset@${VERSION} is already on npm."
+          else
+            npm publish
+          fi
+
+      - name: Create GitHub release
+        if: steps.existing.outputs.state != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          . scripts/retry.sh
+          publish() {
+            if ! gh release view "v${VERSION}" > /dev/null 2>&1; then
+              gh release create "v${VERSION}" --verify-tag \
+                --title "v${VERSION}" \
+                --notes-file "$RUNNER_TEMP/release-meta/notes.md"
+            fi
+          }
+          retry publish

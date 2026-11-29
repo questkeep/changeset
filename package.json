@@ -1,0 +1,53 @@
+{
+  "name": "@questkeep/changeset",
+  "version": "0.0.0",
+  "description": "Changesets for Questkeep and its plugins: record changes as you make them, then compute the next version, write it into the project files and generate the release notes.",
+  "keywords": [
+    "changelog",
+    "changeset",
+    "questkeep",
+    "release",
+    "semver"
+  ],
+  "homepage": "https://github.com/questkeep/changeset#readme",
+  "bugs": "https://github.com/questkeep/changeset/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/questkeep/changeset.git"
+  },
+  "bin": {
+    "questkeep-changeset": "bin/questkeep-changeset.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/lib.mjs",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "lint": "oxlint --deny-warnings",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "typecheck": "tsc --noEmit",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && node bin/questkeep-changeset.mjs check",
+    "changeset": "node bin/questkeep-changeset.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.0.0",
+    "typescript": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

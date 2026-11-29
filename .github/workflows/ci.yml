@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Node and pnpm as pinned in mise.toml.
+      - uses: jdx/mise-action@v5
+
+      - run: pnpm install --frozen-lockfile
+
+      # oxfmt, oxlint, tsc (TypeScript 7 over the JSDoc types), tests, changeset names.
+      - name: pnpm check
+        run: pnpm check
+
+      - name: Package contents
+        if: matrix.os == 'ubuntu-latest'
+        run: npm pack --dry-run
+
+  oldest-node:
+    name: Tests (Node 22, the oldest package.json allows)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      # The package has no runtime dependencies, so no install is needed.
+      - name: Tests
+        run: node --test "test/*.test.mjs"
+
+  changeset:
+    name: Changeset reminder
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Informational only: never fails the build.
+      - name: Warn when a code change has no changeset
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          code="$(printf '%s\n' "$changed" | grep -Ev '^$|^\.github/|^test/|\.md$' || true)"
+          if [ -z "$code" ]; then
+            echo "Only docs, tests, workflow or markdown files changed: no changeset needed."
+          elif printf '%s\n' "$changed" | grep -Eq '^\.changeset/.+\.md$'; then
+            echo "Changeset found."
+          else
+            echo "::warning title=No changeset::This pull request changes code but adds no changeset. If users of the package notice the change, run 'pnpm changeset add <major|minor|patch> \"summary\" --slug <words>'."
+          fi
