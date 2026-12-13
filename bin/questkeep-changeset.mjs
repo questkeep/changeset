@@ -2,7 +2,7 @@
 // @ts-check
 // Changeset CLI. Dependency-free (`node:` built-ins only).
 //
-//   questkeep-changeset add <major|minor|patch> "<summary>" [--slug <words>]
+//   questkeep-changeset add <major|minor|patch> <type> "<summary>" [--<attribute> <value>] [--slug <words>]
 //   questkeep-changeset status
 //   questkeep-changeset check
 //   questkeep-changeset dev-version
@@ -17,15 +17,23 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { changesetProvenance } from "../src/history.mjs";
 import {
   BUMPS,
+  CHANGE_TYPES,
   isBump,
+  isChangeType,
   applyVersion,
   changesetFileName,
+  changesetHeader,
+  combineExtensions,
   currentVersionFromTags,
+  formatAttribute,
   isChangesetFileName,
   nextVersion,
   parseChangeset,
+  noteEntries,
   parseConfig,
   parseSemver,
   renderNotes,
@@ -92,8 +100,40 @@ function currentVersion() {
   return currentVersionFromTags(out.split(/\r?\n/).filter(Boolean));
 }
 
+/** The config, or `null` without `.changeset/config.json`. Fails on a bad one. */
+function readConfigIfAny() {
+  return fs.existsSync(path.join(changesetDir, "config.json")) ? readConfig() : null;
+}
+
 /**
- * Pending changesets as `{ file, bump, body }`, sorted by file name: the `yyyyMMddHHmmss-` prefix
+ * The project's extensions: the modules listed in `extensions` of the config, combined. Fails on a
+ * module that can't be loaded or is malformed.
+ */
+async function loadExtensions() {
+  const files = readConfigIfAny()?.extensions ?? [];
+  /** @type {{ name: string, extension: unknown }[]} */
+  const modules = [];
+  for (const file of files) {
+    const full = path.join(root, file);
+    if (!fs.existsSync(full)) fail(`.changeset/config.json: the extension ${file} does not exist`);
+    try {
+      // Sequential on purpose: the modules are combined in the config's order.
+      // oxlint-disable-next-line no-await-in-loop
+      const loaded = await import(pathToFileURL(full).href);
+      modules.push({ name: file, extension: loaded.default });
+    } catch (e) {
+      fail(`cannot load the extension ${file}: ${messageOf(e)}`);
+    }
+  }
+  try {
+    return combineExtensions(modules);
+  } catch (e) {
+    fail(messageOf(e));
+  }
+}
+
+/**
+ * Pending changesets as `{ file, bump, type, attributes, body }`, sorted by file name: the `yyyyMMddHHmmss-` prefix
  * puts them in release-note order. Fails on malformed files.
  */
 function pendingChangesets() {
@@ -105,8 +145,9 @@ function pendingChangesets() {
       .toSorted()
       .map((file) => {
         const text = fs.readFileSync(path.join(changesetDir, file), "utf8");
-        const { bump, body } = parseChangeset(text, `.changeset/${file}`);
-        return { file, bump, body };
+        return Object.assign(parseChangeset(text, `.changeset/${file}`, extensions.attributes), {
+          file,
+        });
       });
   } catch (e) {
     fail(messageOf(e));
@@ -159,7 +200,17 @@ function printStatus() {
   const next = nextVersion(current, changesets);
   console.log(`Current version (latest v* tag): ${current}`);
   console.log(`Pending changesets: ${changesets.length}`);
-  for (const c of changesets) console.log(`  [${c.bump}] ${c.file}: ${c.body.split("\n")[0]}`);
+  for (const c of changesets) {
+    const tags = [
+      c.bump,
+      c.type,
+      ...Object.entries(c.attributes).map(([key, value]) => {
+        const definition = extensions.attributes[key];
+        return `${key}=${definition ? formatAttribute(definition, value) : String(value)}`;
+      }),
+    ].join(" ");
+    console.log(`  [${tags}] ${c.file}: ${c.body.split("\n")[0]}`);
+  }
   console.log(next ? `Next version: ${next}` : "Next version: none (nothing to release)");
   const unnamed = changesets.filter((c) => !isChangesetFileName(c.file));
   if (unnamed.length > 0) {
@@ -181,23 +232,74 @@ function appendGithubOutput(values) {
   );
 }
 
+/**
+ * The release notes of the changesets, with the pull requests, commits and authors of each.
+ * @param {ReturnType<typeof pendingChangesets>} changesets
+ */
+async function releaseNotes(changesets) {
+  try {
+    const provenance = await changesetProvenance(
+      changesetDir,
+      changesets.map((c) => c.file),
+    );
+    const withProvenance = changesets.map((c) =>
+      Object.assign({}, c, { provenance: provenance.get(c.file) }),
+    );
+    return renderNotes(noteEntries(withProvenance, extensions), extensions.parts);
+  } catch (e) {
+    fail(`cannot write the release notes: ${messageOf(e)}`);
+  }
+}
+
+function addUsage() {
+  const attributes = Object.entries(extensions.attributes).map(
+    ([key, definition]) => ` [--${key} ${definition.description ?? "<value>"}]`,
+  );
+  return `usage: add <${BUMPS.join("|")}> <${Object.keys(CHANGE_TYPES).join("|")}> "<summary>"${attributes.join("")} [--slug <words>]`;
+}
+
 const USAGE =
   "usage: questkeep-changeset <add|status|check|dev-version|plan|version|notes|consume> ...";
 const [command, ...args] = process.argv.slice(2);
+const extensions = await loadExtensions();
 
 switch (command) {
   case "add": {
     const slug = option(args, "slug");
-    const [bump, ...summary] = args.filter((a, i) => a !== "--slug" && args[i - 1] !== "--slug");
-    if (!isBump(bump)) fail(`usage: add <${BUMPS.join("|")}> "<summary>" [--slug <words>]`);
+    const withValue = new Set([
+      "--slug",
+      ...Object.keys(extensions.attributes).map((k) => `--${k}`),
+    ]);
+    for (const arg of args) {
+      if (arg.startsWith("--") && !withValue.has(arg)) fail(`unknown option ${arg}; ${addUsage()}`);
+    }
+    const [bump, type, ...summary] = args.filter(
+      (a, i) => !withValue.has(a) && !withValue.has(args[i - 1] ?? ""),
+    );
+    if (!isBump(bump) || !isChangeType(type)) fail(addUsage());
     const body = summary.join(" ").trim();
     if (!body) fail("the summary must not be empty");
+    /** @type {Record<string, string>} */
+    const attributes = {};
+    for (const [key, definition] of Object.entries(extensions.attributes)) {
+      const value = option(args, key);
+      if (value === undefined) continue;
+      try {
+        attributes[key] = formatAttribute(definition, definition.parse(value));
+      } catch (e) {
+        fail(`--${key}: ${messageOf(e)}`);
+      }
+    }
     fs.mkdirSync(changesetDir, { recursive: true });
     const file = changesetFileName(new Date(), slug ?? body);
     try {
-      fs.writeFileSync(path.join(changesetDir, file), `---\nbump: ${bump}\n---\n${body}\n`, {
-        flag: "wx",
-      });
+      fs.writeFileSync(
+        path.join(changesetDir, file),
+        `${changesetHeader(bump, type, attributes)}${body}\n`,
+        {
+          flag: "wx",
+        },
+      );
     } catch {
       fail(`.changeset/${file} already exists; pass another --slug`);
     }
@@ -215,7 +317,6 @@ switch (command) {
         `changeset names must be yyyyMMddHHmmss-<slug>.md (UTC; 'changeset add' creates them): ${bad.join(", ")}`,
       );
     }
-    if (fs.existsSync(path.join(changesetDir, "config.json"))) readConfig();
     console.log("Changesets ok.");
     break;
   }
@@ -236,7 +337,7 @@ switch (command) {
     const next = nextVersion(current, changesets);
     fs.mkdirSync(outDir, { recursive: true });
     if (next) {
-      fs.writeFileSync(path.join(outDir, "notes.md"), renderNotes(changesets));
+      fs.writeFileSync(path.join(outDir, "notes.md"), await releaseNotes(changesets));
       fs.writeFileSync(
         path.join(outDir, "consumed.txt"),
         `${changesets.map((c) => c.file).join("\n")}\n`,
@@ -257,7 +358,7 @@ switch (command) {
     const out = option(args, "out") ?? fail("usage: notes --out <file>");
     const changesets = pendingChangesets();
     if (changesets.length === 0) fail("no pending changesets");
-    fs.writeFileSync(out, renderNotes(changesets));
+    fs.writeFileSync(out, await releaseNotes(changesets));
     console.log(`Wrote release notes for ${changesets.length} changeset(s) to ${out}`);
     break;
   }

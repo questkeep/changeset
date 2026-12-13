@@ -10,5 +10,5 @@
     "typescript/no-explicit-any": "error",
     "eqeqeq": "error"
   },
-  "ignorePatterns": ["node_modules/**"]
+  "ignorePatterns": ["node_modules/**", "types/**"]
 }

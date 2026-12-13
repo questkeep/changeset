@@ -1,0 +1,14 @@
+{
+  // Declarations for users of the package: `pnpm types` writes types/*.d.mts from the JSDoc of
+  // src/. They are committed (the release publishes without installing TypeScript); CI fails when
+  // they differ from what the sources give.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "types",
+    "rootDir": "src"
+  },
+  "include": ["src"]
+}

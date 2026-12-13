@@ -1,7 +1,7 @@
 // @ts-check
 import assert from "node:assert/strict";
 import { test } from "node:test";
-/** @import { Bump } from "../src/lib.mjs" */
+/** @import { AttributeDefinition, Bump, Changeset, ChangeType, CommitInfo, NoteEntry } from "../src/lib.mjs" */
 import {
   bumpVersion,
   compareSemver,
@@ -21,6 +21,14 @@ import {
   firstNote,
   parseConfig,
   applyVersion,
+  changesetHeader,
+  combineExtensions,
+  commitsQuery,
+  noteEntries,
+  githubRepoFromRemote,
+  parseCommitsResponse,
+  parseGitLog,
+  provenanceOf,
 } from "../src/lib.mjs";
 
 test("changesetFileName puts the UTC time before a short slug", () => {
@@ -80,22 +88,125 @@ test("currentVersionFromTags picks the highest v-tag and ignores the rest", () =
   assert.equal(currentVersionFromTags(["v1.0.0\n", "v0.99.0"]), "1.0.0");
 });
 
-test("parseChangeset reads bump and body", () => {
-  const c = parseChangeset("---\nbump: minor   # major | minor | patch\n---\nAdd Epic.\n\nMore.\n");
-  assert.deepEqual(c, { bump: "minor", body: "Add Epic.\n\nMore." });
-  assert.equal(parseChangeset("---\r\nbump: patch\r\n---\r\nFix.\r\n").body, "Fix.");
+/**
+ * A list attribute like a project might define: `[a, b]` with allowed values.
+ * @type {AttributeDefinition}
+ */
+const tags = {
+  parse: (value) => {
+    const items = value
+      .replace(/^\[(.*)\]$/, "$1")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const bad = items.find((item) => !["x", "y"].includes(item));
+    if (bad !== undefined || items.length === 0) throw new Error(`expected x or y (got '${bad}')`);
+    return items;
+  },
+  format: (value) => `[${/** @type {string[]} */ (value).join(", ")}]`,
+};
+
+/** @type {Changeset} */
+const fixChangeset = { bump: "patch", type: "fix", attributes: {}, body: "Fix." };
+
+test("parseChangeset reads bump, type, extension attributes and body", () => {
+  const c = parseChangeset(
+    "---\nbump: minor   # major | minor | patch\ntype: feat\n---\nAdd Epic.\n\nMore.\n",
+  );
+  assert.deepEqual(c, { bump: "minor", type: "feat", attributes: {}, body: "Add Epic.\n\nMore." });
+  assert.equal(parseChangeset("---\r\nbump: patch\r\ntype: fix\r\n---\r\nFix.\r\n").body, "Fix.");
+  const p = parseChangeset("---\nbump: patch\ntype: fix\ntags: [y, x]\n---\nx\n", "a.md", { tags });
+  assert.deepEqual(p.attributes, { tags: ["y", "x"] });
 });
 
 test("parseChangeset rejects malformed files", () => {
   assert.throws(() => parseChangeset("bump: minor\nText"), /header/);
   assert.throws(() => parseChangeset("---\nbump: minor\nText"), /not closed/);
-  assert.throws(() => parseChangeset("---\nbump: huge\n---\nText"), /bump/);
+  assert.throws(() => parseChangeset("---\nbump: huge\ntype: fix\n---\nText"), /bump/);
   assert.throws(() => parseChangeset("---\n---\nText"), /bump/);
-  assert.throws(() => parseChangeset("---\nbump: patch\n---\n  \n"), /empty/);
+  assert.throws(() => parseChangeset("---\nbump: patch\n---\nText"), /'type' must be one of/);
+  assert.throws(() => parseChangeset("---\nbump: patch\ntype: chore\n---\nText"), /'type'/);
+  assert.throws(() => parseChangeset("---\nbump: patch\ntype: fix\n---\n  \n"), /empty/);
+  const head = "---\nbump: patch\ntype: fix\n";
+  assert.throws(() => parseChangeset(`${head}tags: x\n---\nx`), /unknown header key 'tags'/);
+  assert.throws(
+    () => parseChangeset(`${head}tags: [z]\n---\nx`, "a.md", { tags }),
+    /^Error: a\.md: 'tags': expected x or y \(got 'z'\)$/,
+  );
+});
+
+test("changesetHeader writes attribute texts after bump and type", () => {
+  assert.equal(changesetHeader("minor", "feat"), "---\nbump: minor\ntype: feat\n---\n");
+  const text = `${changesetHeader("patch", "security", { tags: "[x, y]" })}Body.\n`;
+  assert.equal(text, "---\nbump: patch\ntype: security\ntags: [x, y]\n---\nBody.\n");
+  assert.deepEqual(parseChangeset(text, "c", { tags }).attributes, { tags: ["x", "y"] });
+});
+
+test("combineExtensions merges attributes, parts and hooks in order", () => {
+  const ext = combineExtensions([
+    {
+      name: "a.mjs",
+      extension: {
+        attributes: { tags },
+        parts: [{ id: "dev", heading: "For developers" }],
+        part: (/** @type {Changeset} */ c) => (c.attributes.tags ? "dev" : undefined),
+        bullet: (/** @type {string} */ t) => `A ${t}`,
+      },
+    },
+    {
+      name: "b.mjs",
+      extension: { part: () => "ignored", bullet: (/** @type {string} */ t) => `B ${t}` },
+    },
+  ]);
+  assert.deepEqual(Object.keys(ext.attributes), ["tags"]);
+  assert.deepEqual(ext.parts, [{ id: "dev", heading: "For developers" }]);
+  const tagged = { ...fixChangeset, attributes: { tags: ["x"] } };
+  assert.equal(ext.part(tagged), "dev");
+  assert.equal(ext.part(fixChangeset), "ignored");
+  assert.equal(ext.bullet("Fix.", tagged), "B A Fix.");
+});
+
+/** @param {unknown} extension */
+const one = (extension) => () => combineExtensions([{ name: "e.mjs", extension }]);
+
+test("combineExtensions refuses malformed or clashing extensions", () => {
+  assert.throws(one(null), /e\.mjs: the default export must be an object/);
+  assert.throws(one({ hooks: {} }), /unknown key 'hooks'/);
+  assert.throws(one({ attributes: { type: tags } }), /'type' is already defined/);
+  assert.throws(one({ attributes: { "a b": tags } }), /not a valid header key/);
+  assert.throws(one({ attributes: { tags: {} } }), /needs a parse\(value\) function/);
+  assert.throws(one({ parts: [{ id: "p" }] }), /part 'p' needs a 'heading'/);
+  assert.throws(one({ bullet: "x" }), /'bullet' must be a function/);
+  assert.throws(
+    () =>
+      combineExtensions([
+        { name: "a.mjs", extension: { attributes: { tags } } },
+        { name: "b.mjs", extension: { attributes: { tags } } },
+      ]),
+    /b\.mjs: the attribute 'tags' is already defined/,
+  );
+});
+
+test("noteEntries applies the extensions and refuses an undeclared part", () => {
+  const changeset = { ...fixChangeset, file: "a.md" };
+  assert.deepEqual(noteEntries([changeset]), [{ type: "fix", body: "Fix." }]);
+  const ext = combineExtensions([
+    {
+      name: "e",
+      extension: {
+        parts: [{ id: "p", heading: "P" }],
+        part: () => "p",
+        bullet: (/** @type {string} */ t) => `[T] ${t}`,
+      },
+    },
+  ]);
+  assert.deepEqual(noteEntries([changeset], ext), [{ type: "fix", part: "p", body: "[T] Fix." }]);
+  const wrong = combineExtensions([{ name: "e", extension: { part: () => "nope" } }]);
+  assert.throws(() => noteEntries([changeset], wrong), /a\.md: .*unknown part 'nope'/);
 });
 
 /** @param {Bump[]} bumps */
-const cs = (...bumps) => bumps.map((bump) => ({ bump, body: "x" }));
+const cs = (...bumps) => bumps.map((bump) => ({ bump }));
 
 test("highestBump and nextVersion", () => {
   assert.equal(highestBump([]), null);
@@ -107,32 +218,166 @@ test("highestBump and nextVersion", () => {
   assert.equal(nextVersion("0.0.0", cs("patch")), "0.0.1");
 });
 
-test("renderNotes groups by bump with multi-line bullets", () => {
-  const notes = renderNotes([
-    { bump: "patch", body: "Fix a crash." },
-    { bump: "major", body: "New library format.\nRe-scan after updating." },
-    { bump: "minor", body: "Add GOG." },
-    { bump: "minor", body: "Add Xbox." },
-  ]);
+/**
+ * @param {ChangeType} type
+ * @param {string} body
+ * @param {string} [part]
+ * @returns {NoteEntry}
+ */
+const entry = (type, body, part) => (part ? { type, body, part } : { type, body });
+
+test("renderNotes groups by type, the main part first, then each further part", () => {
+  const notes = renderNotes(
+    [
+      entry("fix", "Fix a crash."),
+      entry("feat", "[Store] New store API.", "plugins"),
+      entry("breaking", "New library format.\nRe-scan after updating."),
+      entry("feat", "Add GOG."),
+      entry("security", "[Store, Theme] Themes load only their own files.", "plugins"),
+      entry("feat", "Add Xbox."),
+    ],
+    [
+      { id: "empty", heading: "Nobody" },
+      { id: "plugins", heading: "🧩 For plugin authors" },
+    ],
+  );
   assert.equal(
     notes,
     [
-      "### Major changes",
+      "### ⚠️ Breaking changes",
       "",
       "- New library format.",
       "  Re-scan after updating.",
       "",
-      "### Minor changes",
+      "### ✨ New features",
       "",
       "- Add GOG.",
       "- Add Xbox.",
       "",
-      "### Patch changes",
+      "### 🐛 Bug fixes",
       "",
       "- Fix a crash.",
       "",
+      "### 🧩 For plugin authors",
+      "",
+      "#### 🔒 Security",
+      "",
+      "- [Store, Theme] Themes load only their own files.",
+      "",
+      "#### ✨ New features",
+      "",
+      "- [Store] New store API.",
+      "",
     ].join("\n"),
   );
+});
+
+test("renderNotes ends each bullet with its pull requests, commits and authors", () => {
+  /** @type {NoteEntry} */
+  const withRefs = {
+    ...entry("fix", "Fix a crash.\nSecond line."),
+    provenance: {
+      refs: [
+        { kind: "pr", id: "12", url: "https://github.com/o/r/pull/12" },
+        { kind: "commit", id: "abc1234", url: "https://github.com/o/r/commit/abc1234ff" },
+        { kind: "commit", id: "def5678" },
+      ],
+      authors: ["@octo", "Jane Doe"],
+    },
+  };
+  assert.equal(
+    renderNotes([withRefs]),
+    "### 🐛 Bug fixes\n\n- Fix a crash.\n  Second line. ([#12](https://github.com/o/r/pull/12), [`abc1234`](https://github.com/o/r/commit/abc1234ff), `def5678`) by @octo, Jane Doe\n",
+  );
+});
+
+const sha = (/** @type {string} */ c) => c.repeat(40);
+
+test("parseGitLog reads commits oldest first", () => {
+  const log = `\x1e${sha("b")}\x1fBea\n\n\x1e${sha("a")}\x1fAl Smith\n`;
+  assert.deepEqual(parseGitLog(log), [
+    { sha: sha("a"), name: "Al Smith" },
+    { sha: sha("b"), name: "Bea" },
+  ]);
+  assert.deepEqual(parseGitLog(""), []);
+});
+
+test("githubRepoFromRemote reads https and ssh remotes of github.com only", () => {
+  assert.equal(
+    githubRepoFromRemote("https://github.com/questkeep/questkeep.git\n"),
+    "questkeep/questkeep",
+  );
+  assert.equal(
+    githubRepoFromRemote("git@github.com:questkeep/changeset.git"),
+    "questkeep/changeset",
+  );
+  assert.equal(githubRepoFromRemote("ssh://git@github.com/o/r"), "o/r");
+  assert.equal(githubRepoFromRemote("https://gitlab.com/o/r.git"), null);
+  assert.equal(githubRepoFromRemote("https://github.com/o/r/extra"), null);
+});
+
+test("commitsQuery refuses anything but commit hashes", () => {
+  assert.match(commitsQuery([sha("a")]), /c0: object\(oid: "a{40}"\)/);
+  assert.throws(() => commitsQuery(['a") { x } #']), /not a commit hash/);
+});
+
+test("parseCommitsResponse takes the login and the first merged pull request", () => {
+  const info = parseCommitsResponse(
+    {
+      data: {
+        repository: {
+          c0: {
+            author: { user: { login: "octo" } },
+            associatedPullRequests: {
+              nodes: [
+                { number: 9, url: "u9", merged: false },
+                { number: 14, url: "u14", merged: true },
+                { number: 12, url: "u12", merged: true },
+              ],
+            },
+          },
+          c1: { author: { user: null }, associatedPullRequests: { nodes: [] } },
+          c2: null,
+        },
+      },
+    },
+    [sha("a"), sha("b"), sha("c")],
+  );
+  assert.deepEqual(info.get(sha("a")), { login: "octo", pr: { number: 12, url: "u12" } });
+  assert.deepEqual(info.get(sha("b")), { login: null, pr: null });
+  assert.equal(info.has(sha("c")), false);
+  assert.throws(
+    () => parseCommitsResponse({ errors: [{ message: "Bad credentials" }] }, []),
+    /Bad credentials/,
+  );
+  assert.throws(() => parseCommitsResponse({ data: {} }, []), /no repository/);
+});
+
+test("provenanceOf lists each pull request and author once, other commits by hash", () => {
+  const commits = [
+    { sha: sha("a"), name: "Octo Cat" },
+    { sha: sha("b"), name: "Octo Cat" },
+    { sha: sha("c"), name: "Jane_Doe" },
+    { sha: sha("d"), name: "Octo Cat" },
+  ];
+  /** @type {Map<string, CommitInfo>} */
+  const info = new Map([
+    [sha("a"), { login: "octo", pr: { number: 5, url: "u5" } }],
+    [sha("b"), { login: "octo", pr: { number: 5, url: "u5" } }],
+    [sha("d"), { login: "octo", pr: null }],
+  ]);
+  assert.deepEqual(provenanceOf(commits, info, "https://github.com/o/r/commit/"), {
+    refs: [
+      { kind: "pr", id: "5", url: "u5" },
+      { kind: "commit", id: "ccccccc", url: `https://github.com/o/r/commit/${sha("c")}` },
+      { kind: "commit", id: "ddddddd", url: `https://github.com/o/r/commit/${sha("d")}` },
+    ],
+    authors: ["@octo", "Jane\\_Doe"],
+  });
+  assert.deepEqual(provenanceOf(commits.slice(2, 3), new Map(), null), {
+    refs: [{ kind: "commit", id: "ccccccc" }],
+    authors: ["Jane\\_Doe"],
+  });
 });
 
 test("setTomlVersion edits only the named section", () => {

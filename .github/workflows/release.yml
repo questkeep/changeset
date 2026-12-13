@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # The pull requests named in the release notes.
+      pull-requests: read
       # npm trusted publishing.
       id-token: write
     env:

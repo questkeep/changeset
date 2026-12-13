@@ -1,7 +1,8 @@
 // @ts-check
 // End-to-end tests of the command in throwaway git repositories.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -60,24 +61,122 @@ function run(cwd, ...args) {
 /**
  * @param {string} bump
  * @param {string} body
+ * @param {string} [type]
  */
-const changeset = (bump, body) => `---\nbump: ${bump}\n---\n${body}\n`;
+const changeset = (bump, body, type = "fix") => `---\nbump: ${bump}\ntype: ${type}\n---\n${body}\n`;
 
 test("add names the file by time and slug; status and check see it", () => {
   const dir = repo({ ".changeset/README.md": "ignored" }, ["v0.3.1"]);
-  const added = run(dir, "add", "minor", "Add the dice.", "--slug", "random game");
+  const added = run(dir, "add", "minor", "feat", "Add the dice.", "--slug", "random game");
   assert.equal(added.code, 0, added.err);
   const file = fs.readdirSync(path.join(dir, ".changeset")).find((f) => f !== "README.md") ?? "";
   assert.match(file, /^\d{14}-random-game\.md$/);
   assert.equal(
     fs.readFileSync(path.join(dir, ".changeset", file), "utf8"),
-    changeset("minor", "Add the dice."),
+    changeset("minor", "Add the dice.", "feat"),
   );
   const status = run(dir, "status");
   assert.match(status.out, /Current version \(latest v\* tag\): 0\.3\.1/);
   assert.match(status.out, /Next version: 0\.4\.0/);
   assert.equal(run(dir, "check").code, 0);
   assert.equal(run(dir, "dev-version").out.trim(), "0.4.0");
+});
+
+/** A project extension: a `plugins` list that moves a change to a part of its own, tagged. */
+const EXTENSION = `
+const KINDS = { store: "Store", theme: "Theme" };
+export default {
+  attributes: {
+    plugins: {
+      description: "<store,theme>",
+      parse(value) {
+        const items = value.replace(/^\\[(.*)\\]$/, "$1").split(",").map((v) => v.trim()).filter(Boolean);
+        for (const item of items) if (!(item in KINDS)) throw new Error("unknown kind '" + item + "'");
+        return Object.keys(KINDS).filter((k) => items.includes(k));
+      },
+      format: (kinds) => "[" + kinds.join(", ") + "]",
+    },
+  },
+  parts: [{ id: "plugins", heading: "For plugin authors" }],
+  part: (c) => (c.attributes.plugins ? "plugins" : undefined),
+  bullet: (text, c) =>
+    c.attributes.plugins ? "[" + c.attributes.plugins.map((k) => KINDS[k]).join(", ") + "] " + text : text,
+};
+`;
+
+test("an extension adds an attribute to add, status, check and the notes", () => {
+  const dir = repo({
+    ".changeset/config.json": JSON.stringify({ extensions: ["tools/changeset-ext.mjs"] }),
+    "tools/changeset-ext.mjs": EXTENSION,
+  });
+  const added = run(
+    dir,
+    "add",
+    "patch",
+    "breaking",
+    "--plugins",
+    "theme,store",
+    "Refuse http.",
+    "--slug",
+    "a",
+  );
+  assert.equal(added.code, 0, added.err);
+  const file = fs.readdirSync(path.join(dir, ".changeset")).find((f) => f.endsWith("-a.md")) ?? "";
+  assert.equal(
+    fs.readFileSync(path.join(dir, ".changeset", file), "utf8"),
+    "---\nbump: patch\ntype: breaking\nplugins: [store, theme]\n---\nRefuse http.\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, ".changeset/20200101000000-b.md"),
+    changeset("minor", "Add GOG.", "feat"),
+  );
+  assert.match(run(dir, "status").out, /\[patch breaking plugins=\[store, theme\]\]/);
+  assert.equal(run(dir, "check").code, 0);
+  const out = path.join(dir, "notes.md");
+  const notes = run(dir, "notes", "--out", out);
+  assert.equal(notes.code, 0, notes.err);
+  assert.equal(
+    fs.readFileSync(out, "utf8"),
+    "### ✨ New features\n\n- Add GOG.\n\n### For plugin authors\n\n#### ⚠️ Breaking changes\n\n- [Store, Theme] Refuse http.\n",
+  );
+  assert.match(
+    run(dir, "add", "patch", "fix", "--plugins", "game", "Fix it.").err,
+    /--plugins: unknown kind 'game'/,
+  );
+  assert.match(
+    run(dir, "add", "patch", "fix", "--plugin", "store", "Fix it.").err,
+    /unknown option --plugin;.*\[--plugins <store,theme>\]/,
+  );
+  fs.writeFileSync(
+    path.join(dir, ".changeset/20200101000001-c.md"),
+    "---\nbump: patch\ntype: fix\nplugins: [x]\n---\nx\n",
+  );
+  assert.match(run(dir, "check").err, /20200101000001-c\.md: 'plugins': unknown kind 'x'/);
+});
+
+test("add refuses a missing type; without extensions an attribute is unknown", () => {
+  const dir = repo({});
+  assert.match(run(dir, "add", "patch", "Fix it.").err, /usage: add/);
+  fs.mkdirSync(path.join(dir, ".changeset"));
+  fs.writeFileSync(
+    path.join(dir, ".changeset/20200101000000-a.md"),
+    "---\nbump: patch\ntype: fix\nplugins: [store]\n---\nx\n",
+  );
+  assert.match(run(dir, "check").err, /unknown header key 'plugins'/);
+});
+
+test("a missing, broken or outside extension fails every command", () => {
+  const missing = repo({ ".changeset/config.json": JSON.stringify({ extensions: ["nope.mjs"] }) });
+  assert.match(run(missing, "status").err, /the extension nope\.mjs does not exist/);
+  const broken = repo({
+    ".changeset/config.json": JSON.stringify({ extensions: ["e.mjs"] }),
+    "e.mjs": "export default { parts: 1 };",
+  });
+  assert.match(run(broken, "check").err, /e\.mjs: 'parts' must be an array/);
+  const outside = repo({
+    ".changeset/config.json": JSON.stringify({ extensions: ["../e.mjs"] }),
+  });
+  assert.match(run(outside, "check").err, /extensions\[0\] must be the relative path/);
 });
 
 test("works from a subfolder of the project", () => {
@@ -106,13 +205,141 @@ test("check fails on a malformed changeset", () => {
   const r = run(dir, "check");
   assert.equal(r.code, 1);
   assert.match(r.err, /'bump' must be one of/);
+
+  const untyped = repo({ ".changeset/20260101000000-a.md": "---\nbump: patch\n---\nx\n" });
+  assert.match(run(untyped, "check").err, /'type' must be one of/);
+});
+
+/**
+ * Runs the command without blocking, so a server in this process can answer it.
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {Promise<{ code: number | null, out: string, err: string }>}
+ */
+function runAsync(cwd, args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [bin, ...args], { cwd, env });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (code) => resolve({ code, out, err }));
+  });
+}
+
+test("notes name every commit and pull request of a changeset, following renames", async () => {
+  const dir = repo({ ".changeset/20260101000000-old-name.md": changeset("patch", "Fix.") });
+  /**
+   * @param {string} name
+   * @param {string} message
+   */
+  const commitAs = (name, message) =>
+    execFileSync(
+      "git",
+      ["-c", `user.name=${name}`, "-c", "user.email=x@example.com", "commit", "-q", "-am", message],
+      { cwd: dir },
+    );
+  git(dir, "mv", ".changeset/20260101000000-old-name.md", ".changeset/20260101000000-new.md");
+  commitAs("Rena", "rename");
+  fs.writeFileSync(
+    path.join(dir, ".changeset/20260101000000-new.md"),
+    changeset("patch", "Fix it."),
+  );
+  commitAs("Edi", "edit");
+  fs.writeFileSync(path.join(dir, "other.txt"), "x");
+  git(dir, "add", "other.txt");
+  commitAs("Nobody", "unrelated");
+  const shas = execFileSync("git", ["log", "--format=%H"], { cwd: dir, encoding: "utf8" })
+    .trim()
+    .split("\n")
+    .toReversed();
+  const [initial = "", renamed = "", edited = ""] = shas;
+
+  /** @type {unknown[]} */
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      requests.push({ auth: req.headers.authorization, ...JSON.parse(body) });
+      // The first and second commit came in with pull request 7, the third has no pull request.
+      const pr = { nodes: [{ number: 7, url: "https://github.com/o/r/pull/7", merged: true }] };
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          data: {
+            repository: {
+              c0: { author: { user: { login: "init-er" } }, associatedPullRequests: pr },
+              c1: { author: { user: { login: "rena" } }, associatedPullRequests: pr },
+              c2: { author: { user: null }, associatedPullRequests: { nodes: [] } },
+            },
+          },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(null)));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  try {
+    const out = path.join(dir, "notes.md");
+    const r = await runAsync(dir, ["notes", "--out", out], {
+      ...process.env,
+      GITHUB_REPOSITORY: "o/r",
+      GITHUB_TOKEN: "secret",
+      GITHUB_GRAPHQL_URL: `http://127.0.0.1:${port}/graphql`,
+    });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(
+      fs.readFileSync(out, "utf8"),
+      `### 🐛 Bug fixes\n\n- Fix it. ([#7](https://github.com/o/r/pull/7), [\`${edited.slice(0, 7)}\`](https://github.com/o/r/commit/${edited})) by @init-er, @rena, Edi\n`,
+    );
+    assert.equal(requests.length, 1);
+    const request = /** @type {{ auth: string, query: string, variables: unknown }} */ (
+      requests[0]
+    );
+    assert.equal(request.auth, "bearer secret");
+    assert.deepEqual(request.variables, { owner: "o", name: "r" });
+    assert.deepEqual(
+      [...request.query.matchAll(/oid: "([0-9a-f]+)"/g)].map((m) => m[1]),
+      [initial, renamed, edited],
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test("notes without a token name commits and git names, and fail on a shallow clone", () => {
+  const dir = repo({ ".changeset/20260101000000-a.md": changeset("patch", "Fix.") });
+  git(dir, "remote", "add", "origin", "https://github.com/o/r.git");
+  const out = path.join(dir, "notes.md");
+  const r = spawnSync(process.execPath, [bin, "notes", "--out", out], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_TOKEN: "", GH_TOKEN: "", GITHUB_REPOSITORY: "" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /no GITHUB_TOKEN or GH_TOKEN/);
+  assert.match(
+    fs.readFileSync(out, "utf8"),
+    /^### 🐛 Bug fixes\n\n- Fix\. \(\[`[0-9a-f]{7}`\]\(https:\/\/github\.com\/o\/r\/commit\/[0-9a-f]{40}\)\) by t\n$/,
+  );
+
+  const shallow = fs.mkdtempSync(path.join(os.tmpdir(), "qk-changeset-shallow-"));
+  execFileSync("git", ["clone", "-q", "--depth", "1", `file://${dir}`, shallow], {
+    stdio: "ignore",
+  });
+  const s = run(shallow, "notes", "--out", path.join(shallow, "notes.md"));
+  assert.equal(s.code, 1);
+  assert.match(s.err, /shallow clone/);
 });
 
 test("plan writes notes and the consumed list; consume deletes exactly those", () => {
   const dir = repo(
     {
       ".changeset/20260102000000-b.md": changeset("patch", "Fix a crash."),
-      ".changeset/20260101000000-a.md": changeset("minor", "Add GOG."),
+      ".changeset/20260101000000-a.md": changeset("minor", "Add GOG.", "feat"),
       ".changeset/README.md": "keep",
     },
     ["v0.1.0"],
@@ -131,8 +358,8 @@ test("plan writes notes and the consumed list; consume deletes exactly those", (
     "has_release=true\ncurrent=0.1.0\nversion=0.2.0\n",
   );
   assert.equal(
-    fs.readFileSync(path.join(out, "notes.md"), "utf8"),
-    "### Minor changes\n\n- Add GOG.\n\n### Patch changes\n\n- Fix a crash.\n",
+    fs.readFileSync(path.join(out, "notes.md"), "utf8").replace(/`[0-9a-f]{7}`/g, "SHA"),
+    "### ✨ New features\n\n- Add GOG. (SHA) by t\n\n### 🐛 Bug fixes\n\n- Fix a crash. (SHA) by t\n",
   );
   assert.equal(
     fs.readFileSync(path.join(out, "consumed.txt"), "utf8"),

@@ -32,6 +32,14 @@ jobs:
       - name: pnpm check
         run: pnpm check
 
+      # pnpm check regenerates types/ from the JSDoc; the committed files must match.
+      - name: Type declarations are up to date
+        run: |
+          if ! git diff --exit-code -- types; then
+            echo "::error::types/ is out of date: run 'pnpm types' and commit it."
+            exit 1
+          fi
+
       - name: Package contents
         if: matrix.os == 'ubuntu-latest'
         run: npm pack --dry-run
