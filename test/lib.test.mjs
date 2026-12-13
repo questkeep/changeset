@@ -21,8 +21,10 @@ import {
   firstNote,
   parseConfig,
   applyVersion,
+  changesetBody,
   changesetHeader,
   combineExtensions,
+  commitsChangingText,
   commitsQuery,
   noteEntries,
   githubRepoFromRemote,
@@ -293,13 +295,36 @@ test("renderNotes ends each bullet with its pull requests, commits and authors",
 
 const sha = (/** @type {string} */ c) => c.repeat(40);
 
-test("parseGitLog reads commits oldest first", () => {
-  const log = `\x1e${sha("b")}\x1fBea\n\n\x1e${sha("a")}\x1fAl Smith\n`;
+test("parseGitLog reads commits oldest first, with the file's path in each", () => {
+  const log = `\x1e${sha("b")}\x1fBea\n\nR100\t.changeset/old.md\t.changeset/new.md\n\x1e${sha("a")}\x1fAl Smith\n\nA\t.changeset/old.md\n`;
   assert.deepEqual(parseGitLog(log), [
-    { sha: sha("a"), name: "Al Smith" },
-    { sha: sha("b"), name: "Bea" },
+    { sha: sha("a"), name: "Al Smith", path: ".changeset/old.md" },
+    { sha: sha("b"), name: "Bea", path: ".changeset/new.md" },
+  ]);
+  assert.deepEqual(parseGitLog(`\x1e${sha("c")}\x1fCy\n`), [
+    { sha: sha("c"), name: "Cy", path: "" },
   ]);
   assert.deepEqual(parseGitLog(""), []);
+});
+
+test("changesetBody is the text after the header", () => {
+  assert.equal(changesetBody("---\r\nbump: patch\r\n---\r\n\r\nFix.\r\nMore.\r\n"), "Fix.\nMore.");
+  assert.equal(changesetBody("No header."), "No header.");
+});
+
+test("commitsChangingText keeps the first commit and those that changed the text", () => {
+  const commits = ["a", "b", "c", "d", "e"].map((c) => ({ sha: sha(c) }));
+  const texts = [
+    "---\nbump: patch\n---\nFix.",
+    "---\nbump: patch\ntype: fix\n---\nFix.\n", // header only
+    "---\nbump: patch\ntype: fix\n---\nFix it.",
+    null, // unreadable: counts
+    "---\nbump: minor\ntype: fix\n---\nFix it.", // header only, after an unreadable one: counts
+  ];
+  assert.deepEqual(
+    commitsChangingText(commits, texts).map((c) => c.sha[0]),
+    ["a", "c", "d", "e"],
+  );
 });
 
 test("githubRepoFromRemote reads https and ssh remotes of github.com only", () => {

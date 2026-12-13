@@ -63,8 +63,9 @@ Add Epic, GOG and Xbox providers.
 - Fix a crash. ([#12](…/pull/12), [`abc1234`](…/commit/abc1234…)) by @octo, @jane
 ```
 
-- Every commit that added or changed the changeset counts, following renames (`git log --follow`,
-  merge commits left out).
+- The commit that added the changeset counts, and every later one that changed its text, following
+  renames (`git log --follow`, merge commits left out). A commit that only changed the header (say,
+  added a `type` to every pending file) or only renamed the file does not.
 - A commit that came in through a pull request is named by the pull request (once, however many
   of its commits touched the file); any other by its first seven characters.
 - Authors are GitHub logins (`@octo`), each once. Without a login (no GitHub account for the

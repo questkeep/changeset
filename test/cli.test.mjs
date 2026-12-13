@@ -240,7 +240,7 @@ function runAsync(cwd, args, env) {
   });
 }
 
-test("notes name every commit and pull request of a changeset, following renames", async () => {
+test("notes name the commits and pull requests that wrote a changeset's text, following renames", async () => {
   const dir = repo({ ".changeset/20260101000000-old-name.md": changeset("patch", "Fix.") });
   /**
    * @param {string} name
@@ -259,6 +259,12 @@ test("notes name every commit and pull request of a changeset, following renames
     changeset("patch", "Fix it."),
   );
   commitAs("Edi", "edit");
+  // Only the header changes: this commit does not count.
+  fs.writeFileSync(
+    path.join(dir, ".changeset/20260101000000-new.md"),
+    changeset("minor", "Fix it.", "improve"),
+  );
+  commitAs("Headi", "retype");
   fs.writeFileSync(path.join(dir, "other.txt"), "x");
   git(dir, "add", "other.txt");
   commitAs("Nobody", "unrelated");
@@ -266,7 +272,8 @@ test("notes name every commit and pull request of a changeset, following renames
     .trim()
     .split("\n")
     .toReversed();
-  const [initial = "", renamed = "", edited = ""] = shas;
+  // The rename and the header-only change are left out.
+  const [initial = "", , edited = ""] = shas;
 
   /** @type {unknown[]} */
   const requests = [];
@@ -275,7 +282,7 @@ test("notes name every commit and pull request of a changeset, following renames
     req.on("data", (d) => (body += d));
     req.on("end", () => {
       requests.push({ auth: req.headers.authorization, ...JSON.parse(body) });
-      // The first and second commit came in with pull request 7, the third has no pull request.
+      // The first commit came in with pull request 7, the edit has no pull request.
       const pr = { nodes: [{ number: 7, url: "https://github.com/o/r/pull/7", merged: true }] };
       res.setHeader("content-type", "application/json");
       res.end(
@@ -283,8 +290,7 @@ test("notes name every commit and pull request of a changeset, following renames
           data: {
             repository: {
               c0: { author: { user: { login: "init-er" } }, associatedPullRequests: pr },
-              c1: { author: { user: { login: "rena" } }, associatedPullRequests: pr },
-              c2: { author: { user: null }, associatedPullRequests: { nodes: [] } },
+              c1: { author: { user: null }, associatedPullRequests: { nodes: [] } },
             },
           },
         }),
@@ -305,7 +311,7 @@ test("notes name every commit and pull request of a changeset, following renames
     assert.equal(r.code, 0, r.err);
     assert.equal(
       fs.readFileSync(out, "utf8"),
-      `### 🐛 Bug fixes\n\n- Fix it. ([#7](https://github.com/o/r/pull/7), [\`${edited.slice(0, 7)}\`](https://github.com/o/r/commit/${edited})) by @init-er, @rena, Edi\n`,
+      `### 💎 Improvements\n\n- Fix it. ([#7](https://github.com/o/r/pull/7), [\`${edited.slice(0, 7)}\`](https://github.com/o/r/commit/${edited})) by @init-er, Edi\n`,
     );
     assert.equal(requests.length, 1);
     const request = /** @type {{ auth: string, query: string, variables: unknown }} */ (
@@ -315,7 +321,7 @@ test("notes name every commit and pull request of a changeset, following renames
     assert.deepEqual(request.variables, { owner: "o", name: "r" });
     assert.deepEqual(
       [...request.query.matchAll(/oid: "([0-9a-f]+)"/g)].map((m) => m[1]),
-      [initial, renamed, edited],
+      [initial, edited],
     );
   } finally {
     server.close();

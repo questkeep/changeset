@@ -535,21 +535,67 @@ export function renderNotes(entries, parts = []) {
 
 // --- Where a changeset came from ----------------------------------------------------------------
 
-/** The `--format` of `git log` that {@link parseGitLog} reads. */
+/** The `--format` of `git log --name-status` that {@link parseGitLog} reads. */
 export const GIT_LOG_FORMAT = "%x1e%H%x1f%an";
 
 /**
- * Parses `git log --format=${GIT_LOG_FORMAT}` output into commits, oldest first.
+ * Parses `git log --name-status --format=${GIT_LOG_FORMAT}` output into commits, oldest first,
+ * each with the path the file had in that commit (the new one for a rename; `""` when the status
+ * line is missing).
  * @param {string} text
- * @returns {{ sha: string, name: string }[]}
+ * @returns {{ sha: string, name: string, path: string }[]}
  */
 export function parseGitLog(text) {
-  return text
-    .split("\x1e")
-    .map((record) => record.trim().split("\x1f"))
-    .filter((fields) => fields.length === 2 && /^[0-9a-f]{40,64}$/.test(fields[0] ?? ""))
-    .map(([sha = "", name = ""]) => ({ sha, name: name.trim() }))
-    .toReversed();
+  /** @type {{ sha: string, name: string, path: string }[]} */
+  const commits = [];
+  for (const record of text.split("\x1e")) {
+    const [head = "", ...lines] = record.trim().split(/\r?\n/);
+    const [sha = "", name = "", ...rest] = head.split("\x1f");
+    if (rest.length > 0 || !/^[0-9a-f]{40,64}$/.test(sha)) continue;
+    const status = lines.findLast((l) => l.includes("\t"));
+    commits.push({ sha, name: name.trim(), path: status?.split("\t").at(-1)?.trim() ?? "" });
+  }
+  return commits.toReversed();
+}
+
+/**
+ * The text of a changeset file without its header: what the notes show.
+ * @param {string} text
+ */
+export function changesetBody(text) {
+  const lines = stripBom(text).split(/\r?\n/);
+  const end =
+    lines[0]?.trim() === "---" ? lines.findIndex((l, i) => i > 0 && l.trim() === "---") : -1;
+  return lines
+    .slice(end + 1)
+    .join("\n")
+    .trim();
+}
+
+/**
+ * The commits that count for a changeset's references: the one that added it, and every later one
+ * that changed its text. Commits that only changed the header (a `type` added, a bump raised) or
+ * only renamed the file are left out. `texts[i]` is the file as commit `i` left it (oldest
+ * first), `null` when it can't be read: such a commit counts.
+ * @template {{ sha: string }} C
+ * @param {readonly C[]} commits
+ * @param {readonly (string | null)[]} texts
+ * @returns {C[]}
+ */
+export function commitsChangingText(commits, texts) {
+  /** @type {string | null} */
+  let previous = null;
+  return commits.filter((_, i) => {
+    const text = texts[i];
+    if (text === null || text === undefined) {
+      previous = null;
+      return true;
+    }
+    const body = changesetBody(text);
+    const counts = previous === null || body !== previous;
+    previous = body;
+    return counts;
+  });
 }
 
 /**

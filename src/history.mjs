@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import {
   GIT_LOG_FORMAT,
+  commitsChangingText,
   commitsQuery,
   githubRepoFromRemote,
   parseCommitsResponse,
@@ -113,11 +114,23 @@ export async function changesetProvenance(changesetDir, files, options = {}) {
       "log",
       "--follow",
       "--no-merges",
+      "--name-status",
       `--format=${GIT_LOG_FORMAT}`,
       "--",
       file,
     ]);
-    commitsByFile.set(file, parseGitLog(log));
+    const commits = parseGitLog(log);
+    // The file as each commit left it, to leave out commits that changed only its header.
+    const texts = commits.map((c) => {
+      if (!c.path) return null;
+      try {
+        return git(changesetDir, ["show", `${c.sha}:${c.path}`]);
+      } catch {
+        // Not readable at that commit (an odd path): the commit counts.
+        return null;
+      }
+    });
+    commitsByFile.set(file, commitsChangingText(commits, texts));
   }
   const repository = githubRepository(changesetDir, env);
   const token = env.GITHUB_TOKEN || env.GH_TOKEN;
