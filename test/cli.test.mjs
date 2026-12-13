@@ -46,6 +46,18 @@ function repo(files, tags = []) {
 }
 
 /**
+ * The environment of the command: without the GitHub variables of a CI run (repository, token), so
+ * the throwaway repositories are not linked to it.
+ */
+const ENV = {
+  ...process.env,
+  GITHUB_REPOSITORY: "",
+  GITHUB_TOKEN: "",
+  GH_TOKEN: "",
+  GITHUB_SERVER_URL: "",
+};
+
+/**
  * @param {string} cwd
  * @param {string[]} args
  */
@@ -53,7 +65,7 @@ function run(cwd, ...args) {
   const r = spawnSync(process.execPath, [bin, ...args], {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_OUTPUT: "" },
+    env: { ...ENV, GITHUB_OUTPUT: "" },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
@@ -285,7 +297,7 @@ test("notes name every commit and pull request of a changeset, following renames
   try {
     const out = path.join(dir, "notes.md");
     const r = await runAsync(dir, ["notes", "--out", out], {
-      ...process.env,
+      ...ENV,
       GITHUB_REPOSITORY: "o/r",
       GITHUB_TOKEN: "secret",
       GITHUB_GRAPHQL_URL: `http://127.0.0.1:${port}/graphql`,
@@ -317,7 +329,7 @@ test("notes without a token name commits and git names, and fail on a shallow cl
   const r = spawnSync(process.execPath, [bin, "notes", "--out", out], {
     cwd: dir,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_TOKEN: "", GH_TOKEN: "", GITHUB_REPOSITORY: "" },
+    env: ENV,
   });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /no GITHUB_TOKEN or GH_TOKEN/);
@@ -350,7 +362,7 @@ test("plan writes notes and the consumed list; consume deletes exactly those", (
   const r = spawnSync(process.execPath, [bin, "plan", "--out-dir", out, "--github-output"], {
     cwd: dir,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_OUTPUT: ghOutput },
+    env: { ...ENV, GITHUB_OUTPUT: ghOutput },
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(
@@ -384,7 +396,7 @@ test("plan without changesets reports no release", () => {
     [bin, "plan", "--out-dir", path.join(dir, "out"), "--github-output"],
     {
       cwd: dir,
-      env: { ...process.env, GITHUB_OUTPUT: ghOutput },
+      env: { ...ENV, GITHUB_OUTPUT: ghOutput },
     },
   );
   assert.equal(fs.readFileSync(ghOutput, "utf8"), "has_release=false\ncurrent=0.0.0\nversion=\n");
