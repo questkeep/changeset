@@ -34,6 +34,7 @@ jobs:
 
       # pnpm check regenerates types/ from the JSDoc; the committed files must match.
       - name: Type declarations are up to date
+        shell: bash
         run: |
           if ! git diff --exit-code -- types; then
             echo "::error::types/ is out of date: run 'pnpm types' and commit it."
